@@ -2,7 +2,6 @@ import os, time, threading, requests
 from datetime import datetime, timezone, timedelta
 from http.server import HTTPServer, BaseHTTPRequestHandler
 
-# Separate Environment Variables for Gold Project
 BOT_TOKEN = (os.environ.get("GOLD_BOT_TOKEN") or os.environ.get("BOT_TOKEN") or "").strip()
 CHAT_ID = (os.environ.get("GOLD_CHAT_ID") or os.environ.get("CHAT_ID") or "").strip()
 RENDER_URL = os.environ.get("RENDER_EXTERNAL_URL", "").strip()
@@ -10,24 +9,26 @@ RENDER_URL = os.environ.get("RENDER_EXTERNAL_URL", "").strip()
 IST = timezone(timedelta(hours=5, minutes=30))
 SYMBOL = "GC=F"                 # Gold Futures (Real-Time XAU/USD Proxy)
 VIRTUAL_BALANCE = 500.0         # Starting Virtual Capital ($500)
-RISK_PER_TRADE_PCT = 0.02       # 2% Risk per trade ($10 initial risk)
-SPREAD_SLIPPAGE = 0.35          # Realistic Gold Broker Spread + Slippage ($0.35/oz)
+RISK_PER_TRADE_PCT = 0.015      # 1.5% Risk per scalp (~$7.50 risk)
+SPREAD_SLIPPAGE = 0.35          # Realistic Gold Spread + Slippage ($0.35/oz)
 
-# Gold ATR & Multi-Stage Profit Protection
-ATR_SL_MULT = 1.8               # Dynamic SL = 1.8x 15m ATR (Clamped $4.0 to $12.0)
-BE_TRIGGER_DOLLARS = 4.0        # +$4.00 move -> SL moves to Breakeven
-PARTIAL_TP_DOLLARS = 6.5        # +$6.50 move -> Book 50% profit & lock +$1.50 floor
-TRAIL_START_DOLLARS = 8.5       # +$8.50 move -> Trail $4.50 behind peak price
-TRAIL_GAP_DOLLARS = 4.5
-DAILY_LOSS_LIMIT_PCT = 0.05     # Pause trading if daily loss hits -5%
-COOLDOWN_SEC = 2700             # 45-min cooldown after SL
+# V2 Sniper Scalp SL & Fast Profit Protection
+ATR_SL_MULT = 1.5               # Tighter 1.5x ATR SL (Clamped $3.50 to $7.50)
+BE_TRIGGER_DOLLARS = 3.50       # +$3.50 move -> SL moves to Breakeven (+$0.60)
+PARTIAL_TP_DOLLARS = 5.50       # +$5.50 move -> Book 50% profit & lock +$1.80 floor
+TRAIL_START_DOLLARS = 7.50      # +$7.50 move -> Tight $2.50 trail behind peak
+TRAIL_GAP_DOLLARS = 2.50
+DAILY_LOSS_LIMIT_PCT = 0.04     # Pause trading if daily loss hits -4%
+UNIVERSAL_COOLDOWN_SEC = 1800   # 30-min cooldown after ANY trade close (Win or Loss)
+ZONE_BLOCK_SEC = 5400           # 90-min block near a recent SL price (+/- $4.00)
 
-active_trade = None             # Strictly 1 precision Gold trade at a time
+active_trade = None
 closed_trades = []
 latest_price = 0.0
-trend_1h_cache = {"dir": "CHOP", "adx": 0.0, "ts": 0}
-last_sl_time = 0
-start_time = datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S IST")
+latest_vwap = 0.0
+trend_cache = {"dir": "CHOP", "adx": 0.0, "ts": 0}
+last_close_time = 0
+blocked_zones = []              # List of {"side": str, "price": float, "ts": float}
 last_daily_report_date = ""
 paused_today_date = ""
 
@@ -35,7 +36,7 @@ class HealthHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200)
         self.end_headers()
-        self.wfile.write(b"GOLD BOT OK")
+        self.wfile.write(b"GOLD SCALPER V2 OK")
     def log_message(self, *args):
         pass
 
@@ -67,10 +68,15 @@ def keep_alive():
             except Exception:
                 pass
 
-def is_active_session(now_ist):
-    # Active only during London + New York overlap (12:30 PM to 11:30 PM IST)
+def get_session_info(now_ist):
     mins = now_ist.hour * 60 + now_ist.minute
-    return (12 * 60 + 30) <= mins <= (23 * 60 + 30)
+    if (18 * 60) <= mins <= (22 * 60 + 30):
+        return True, "🔥 NY KILLZONE (Prime Scalp)"
+    if (12 * 60 + 30) <= mins < (18 * 60):
+        return True, "🟢 LONDON SESSION (Active)"
+    if (22 * 60 + 30) < mins <= (23 * 60 + 30):
+        return True, "🟡 NY LATE SESSION"
+    return False, "💤 ASIAN OFF-HOURS (Wait)"
 
 def calc_unrealized(t, px):
     diff = (px - t["entry"]) if t["side"] == "BUY" else (t["entry"] - px)
@@ -79,33 +85,35 @@ def calc_unrealized(t, px):
 def build_status():
     now_ist = datetime.now(IST)
     today_str = now_ist.strftime("%d-%m-%Y")
-    session_str = "🟢 LONDON/NY ACTIVE" if is_active_session(now_ist) else "💤 ASIAN SESSION (Filter Wait)"
+    _, session_str = get_session_info(now_ist)
     if paused_today_date == today_str:
         session_str = "🛑 PAUSED (Daily Loss Limit)"
 
     realized = sum(t["pnl"] for t in closed_trades)
     wins = sum(1 for t in closed_trades if t["pnl"] > 0)
     unrealized = calc_unrealized(active_trade, latest_price) if active_trade else 0.0
+    cd_rem = max(0, int((UNIVERSAL_COOLDOWN_SEC - (time.time() - last_close_time)) / 60))
 
     header = (
-        f"🥇 *XAU/USD Gold Pro Bot V1*\n"
+        f"🥇 *XAU/USD Gold Sniper Scalper V2*\n"
         f"Session: *{session_str}*\n"
-        f"1H Bias: *{trend_1h_cache['dir']}* (ADX: `{trend_1h_cache['adx']:.1f}`)\n"
+        f"Macro Bias (1H+15m): *{trend_cache['dir']}* (ADX: `{trend_cache['adx']:.1f}`)\n"
+        f"Gold: `${latest_price:.2f}` | 5m VWAP: `${latest_vwap:.2f}`\n"
         f"Balance: *${VIRTUAL_BALANCE:.2f}* (Realized: `${realized:+.2f}`)\n"
-        f"Live Gold: `${latest_price:.2f}` | Unrealized: `${unrealized:+.2f}`\n"
-        f"Closed: *{len(closed_trades)}* (Wins: *{wins}*)\n"
+        f"Floating: `${unrealized:+.2f}` | Closed: *{len(closed_trades)}* (W: *{wins}*)\n"
     )
 
     if active_trade:
         t = active_trade
-        stage = "🔒TRAIL" if t["trailing"] else ("💰50%BOOKED" if t["partial_done"] else ("🛡️BE" if t["be_locked"] else "⏳OPEN"))
+        stage = "🔒TIGHT-TRAIL" if t["trailing"] else ("💰50%BOOKED" if t["partial_done"] else ("🛡️BE" if t["be_locked"] else "⚡15s-MONITOR"))
         pos_txt = (
-            f"\n📌 *Active Position [{stage}]:*\n"
+            f"\n📌 *Active Scalp [{stage}]:*\n"
             f"• *{t['side']}* `{t['rem_oz']:.2f} oz` @ `${t['entry']:.2f}`\n"
-            f"• Current SL: `${t['sl']:.2f}` | Floating PnL: `${unrealized:+.2f}`"
+            f"• SL: `${t['sl']:.2f}` | Peak: `${t['peak']:.2f}` | PnL: `${unrealized:+.2f}`"
         )
     else:
-        pos_txt = "\n📌 *Active Position:* _Scanning for high-probability setup..._"
+        cd_txt = f" (Cooldown: `{cd_rem}m` left)" if cd_rem > 0 else ""
+        pos_txt = f"\n📌 *Active Scalp:* _Scanning 5m VWAP setup{cd_txt}..._"
 
     return header + pos_txt + "\n\n_Commands:_ `/status` | `/history` | `/session`"
 
@@ -113,13 +121,13 @@ def build_history():
     today_str = datetime.now(IST).strftime("%d-%m-%Y")
     today_trades = [t for t in closed_trades if t["date"] == today_str]
     if not today_trades and not active_trade:
-        return f"📜 *Gold Trade History ({today_str})*\n_No trades executed today yet._"
-    lines = [f"📜 *Gold Trade History ({today_str})*"]
+        return f"📜 *Gold Scalp History ({today_str})*\n_No trades executed today yet._"
+    lines = [f"📜 *Gold Scalp History ({today_str})*"]
     for i, t in enumerate(today_trades, 1):
         icon = "✅" if t["pnl"] > 0 else "❌"
         lines.append(
             f"{i}. {icon} *{t['side']}* `{t['oz']:.2f}oz` [{t['reason']}] `{t['time']}`\n"
-            f"   Entry: `${t['entry']:.2f}` → Exit: `${t['exit']:.2f}` | Net PnL: `${t['pnl']:+.2f}`"
+            f"   Entry: `${t['entry']:.2f}` → Exit: `${t['exit']:.2f}` | Net: `${t['pnl']:+.2f}`"
         )
     total_pnl = sum(t["pnl"] for t in today_trades)
     wins = sum(1 for t in today_trades if t["pnl"] > 0)
@@ -150,8 +158,8 @@ def tg_listener():
                     send_tg(build_history())
                 elif txt in ("/session", "session"):
                     now_ist = datetime.now(IST)
-                    st = "🟢 Active (12:30 PM - 11:30 PM IST)" if is_active_session(now_ist) else "💤 Off-Hours (Waiting for London Open)"
-                    send_tg(f"🕒 *Gold Session Info*\nCurrent IST: `{now_ist.strftime('%H:%M IST')}`\nStatus: *{st}*")
+                    _, st = get_session_info(now_ist)
+                    send_tg(f"🕒 *Gold Scalper Session*\nIST: `{now_ist.strftime('%H:%M IST')}`\nStatus: *{st}*")
         except Exception:
             time.sleep(5)
 
@@ -161,20 +169,22 @@ def fetch_gold_candles(interval, range_str):
         url,
         params={"interval": interval, "range": range_str},
         headers={"User-Agent": "Mozilla/5.0"},
-        timeout=12,
+        timeout=10,
     )
     r.raise_for_status()
     res = r.json()["chart"]["result"][0]
     q = res["indicators"]["quote"][0]
+    ts = res["timestamp"]
     candles = []
-    for i in range(len(res["timestamp"])):
+    for i in range(len(ts)):
         if q["close"][i] is not None and q["high"][i] is not None and q["low"][i] is not None:
             candles.append({
+                "dt": datetime.fromtimestamp(ts[i], tz=IST),
                 "o": float(q["open"][i]),
                 "h": float(q["high"][i]),
                 "l": float(q["low"][i]),
                 "c": float(q["close"][i]),
-                "v": float(q["volume"][i] or 0),
+                "v": float(q["volume"][i] or 1.0),
             })
     return candles
 
@@ -222,32 +232,60 @@ def calc_adx(candles, period=14):
     mdi = 100 * (sum(minus_dm[-period:]) / atr_s)
     return 0.0 if (pdi + mdi) == 0 else 100 * abs(pdi - mdi) / (pdi + mdi)
 
-def update_1h_bias():
-    global trend_1h_cache
-    if (time.time() - trend_1h_cache["ts"]) < 900:
+def calc_intraday_vwap(candles_5m, today_str):
+    today_c = [c for c in candles_5m if c["dt"].strftime("%d-%m-%Y") == today_str]
+    src = today_c if len(today_c) >= 5 else candles_5m[-30:]
+    pv_sum, v_sum = 0.0, 0.0
+    for c in src:
+        typical = (c["h"] + c["l"] + c["c"]) / 3.0
+        vol = max(1.0, c["v"])
+        pv_sum += typical * vol
+        v_sum += vol
+    return (pv_sum / v_sum) if v_sum > 0 else src[-1]["c"]
+
+def update_macro_bias():
+    global trend_cache
+    if (time.time() - trend_cache["ts"]) < 600:
         return
     try:
-        candles_1h = fetch_gold_candles("1h", "1mo")
-        if len(candles_1h) >= 55:
-            closes = [c["c"] for c in candles_1h]
-            ema21 = calc_ema(closes[-30:], 21)
-            ema50 = calc_ema(closes[-55:], 50)
-            adx = calc_adx(candles_1h, 14)
-            if closes[-1] > ema50 and ema21 > ema50 and adx >= 22:
+        c_1h = fetch_gold_candles("1h", "1mo")
+        time.sleep(0.4)
+        c_15m = fetch_gold_candles("15m", "5d")
+        if len(c_1h) >= 55 and len(c_15m) >= 25:
+            cl_1h = [c["c"] for c in c_1h]
+            cl_15m = [c["c"] for c in c_15m]
+            ema21_1h = calc_ema(cl_1h[-30:], 21)
+            ema50_1h = calc_ema(cl_1h[-55:], 50)
+            ema21_15m = calc_ema(cl_15m[-25:], 21)
+            adx_1h = calc_adx(c_1h, 14)
+
+            if cl_1h[-1] > ema50_1h and ema21_1h > ema50_1h and cl_15m[-1] > ema21_15m and adx_1h >= 22:
                 direction = "BULL"
-            elif closes[-1] < ema50 and ema21 < ema50 and adx >= 22:
+            elif cl_1h[-1] < ema50_1h and ema21_1h < ema50_1h and cl_15m[-1] < ema21_15m and adx_1h >= 22:
                 direction = "BEAR"
             else:
                 direction = "CHOP"
-            trend_1h_cache = {"dir": direction, "adx": adx, "ts": time.time()}
+            trend_cache = {"dir": direction, "adx": adx_1h, "ts": time.time()}
     except Exception as e:
-        print("1H Gold bias err:", e)
+        print("Macro bias err:", e)
 
-def record_close(side, reason, entry, exit_px, oz_closed):
-    global VIRTUAL_BALANCE
+def is_zone_blocked(side, px):
+    now_ts = time.time()
+    blocked_zones[:] = [z for z in blocked_zones if (now_ts - z["ts"]) < ZONE_BLOCK_SEC]
+    for z in blocked_zones:
+        if z["side"] == side and abs(px - z["price"]) <= 4.0:
+            return True
+    return False
+
+def record_close(side, reason, entry, exit_px, oz_closed, is_final=True):
+    global VIRTUAL_BALANCE, last_close_time
     raw_diff = (exit_px - entry) if side == "BUY" else (entry - exit_px)
     net_pnl = (raw_diff - SPREAD_SLIPPAGE) * oz_closed
     VIRTUAL_BALANCE += net_pnl
+    if is_final:
+        last_close_time = time.time()  # Universal cooldown after ANY final exit
+        if reason == "STOP-LOSS":
+            blocked_zones.append({"side": side, "price": entry, "ts": time.time()})
     t_now = datetime.now(IST)
     closed_trades.append({
         "side": side, "reason": reason, "oz": oz_closed,
@@ -256,125 +294,148 @@ def record_close(side, reason, entry, exit_px, oz_closed):
     })
     return net_pnl
 
-def scan_gold():
-    global active_trade, latest_price, last_daily_report_date, paused_today_date, last_sl_time
+def manage_active_scalp(px):
+    global active_trade
+    t = active_trade
+    if t["side"] == "BUY":
+        move = px - t["entry"]
+        if px > t["peak"]:
+            t["peak"] = px
+        if move >= BE_TRIGGER_DOLLARS and not t["be_locked"]:
+            t["sl"] = round(t["entry"] + 0.60, 2)
+            t["be_locked"] = True
+            send_tg(f"🛡️ *Scalp BE Locked!* BUY @ `${t['entry']:.2f}`\nSL moved to `${t['sl']:.2f}` (+${move:.2f})")
+        if move >= PARTIAL_TP_DOLLARS and not t["partial_done"]:
+            half_oz = round(t["rem_oz"] * 0.5, 2)
+            t["rem_oz"] = round(t["rem_oz"] - half_oz, 2)
+            t["partial_done"] = True
+            t["sl"] = round(t["entry"] + 1.80, 2)
+            booked = record_close("BUY", "PARTIAL-50%", t["entry"], px, half_oz, is_final=False)
+            send_tg(f"💰 *50% Scalp Booked!* +`${booked:.2f}` @ `${px:.2f}`\nRunner SL locked at `${t['sl']:.2f}`")
+        if move >= TRAIL_START_DOLLARS:
+            new_sl = round(t["peak"] - TRAIL_GAP_DOLLARS, 2)
+            if new_sl > t["sl"]:
+                t["sl"] = new_sl
+                t["trailing"] = True
+        if px <= t["sl"]:
+            reason = "TRAIL-RUNNER" if t["trailing"] else ("PROFIT-LOCK" if t["partial_done"] else ("BREAKEVEN" if t["be_locked"] else "STOP-LOSS"))
+            pnl = record_close("BUY", reason, t["entry"], px, t["rem_oz"], is_final=True)
+            active_trade = None
+            send_tg(f"🔔 *GOLD {reason}* | BUY\nEntry: `${t['entry']:.2f}` → Exit: `${px:.2f}`\nNet PnL: `${pnl:+.2f}` | Balance: *${VIRTUAL_BALANCE:.2f}*\n_30m Cooldown Active_")
+    else:
+        move = t["entry"] - px
+        if px < t["peak"]:
+            t["peak"] = px
+        if move >= BE_TRIGGER_DOLLARS and not t["be_locked"]:
+            t["sl"] = round(t["entry"] - 0.60, 2)
+            t["be_locked"] = True
+            send_tg(f"🛡️ *Scalp BE Locked!* SELL @ `${t['entry']:.2f}`\nSL moved to `${t['sl']:.2f}` (+${move:.2f})")
+        if move >= PARTIAL_TP_DOLLARS and not t["partial_done"]:
+            half_oz = round(t["rem_oz"] * 0.5, 2)
+            t["rem_oz"] = round(t["rem_oz"] - half_oz, 2)
+            t["partial_done"] = True
+            t["sl"] = round(t["entry"] - 1.80, 2)
+            booked = record_close("SELL", "PARTIAL-50%", t["entry"], px, half_oz, is_final=False)
+            send_tg(f"💰 *50% Scalp Booked!* +`${booked:.2f}` @ `${px:.2f}`\nRunner SL locked at `${t['sl']:.2f}`")
+        if move >= TRAIL_START_DOLLARS:
+            new_sl = round(t["peak"] + TRAIL_GAP_DOLLARS, 2)
+            if new_sl < t["sl"]:
+                t["sl"] = new_sl
+                t["trailing"] = True
+        if px >= t["sl"]:
+            reason = "TRAIL-RUNNER" if t["trailing"] else ("PROFIT-LOCK" if t["partial_done"] else ("BREAKEVEN" if t["be_locked"] else "STOP-LOSS"))
+            pnl = record_close("SELL", reason, t["entry"], px, t["rem_oz"], is_final=True)
+            active_trade = None
+            send_tg(f"🔔 *GOLD {reason}* | SELL\nEntry: `${t['entry']:.2f}` → Exit: `${px:.2f}`\nNet PnL: `${pnl:+.2f}` | Balance: *${VIRTUAL_BALANCE:.2f}*\n_30m Cooldown Active_")
+
+def scan_gold_scalper():
+    global active_trade, latest_price, latest_vwap, last_daily_report_date, paused_today_date
     now_ist = datetime.now(IST)
     today_str = now_ist.strftime("%d-%m-%Y")
 
     if now_ist.hour == 23 and now_ist.minute >= 55 and last_daily_report_date != today_str:
         last_daily_report_date = today_str
-        send_tg("🌙 *Gold Bot Daily Report*\n\n" + build_history())
+        send_tg("🌙 *Gold Sniper V2 Daily Report*\n\n" + build_history())
 
     today_realized = sum(t["pnl"] for t in closed_trades if t["date"] == today_str)
     day_start_bal = VIRTUAL_BALANCE - today_realized
     if day_start_bal > 0 and today_realized <= -(day_start_bal * DAILY_LOSS_LIMIT_PCT):
         if paused_today_date != today_str:
             paused_today_date = today_str
-            send_tg(f"🛑 *Gold Daily Loss Guard!*\nLoss: `${today_realized:+.2f}` (-5% limit). Paused until midnight IST.")
+            send_tg(f"🛑 *Gold Daily Loss Guard (-4%)*\nLoss: `${today_realized:+.2f}`. Paused until midnight IST.")
 
-    update_1h_bias()
-    candles = fetch_gold_candles("15m", "5d")
-    if len(candles) < 30:
+    # Fast 1m tick management when trade is active
+    if active_trade:
+        c_1m = fetch_gold_candles("1m", "1d")
+        if c_1m:
+            latest_price = c_1m[-1]["c"]
+            manage_active_scalp(latest_price)
         return
 
-    closes = [c["c"] for c in candles]
+    update_macro_bias()
+    c_5m = fetch_gold_candles("5m", "5d")
+    if len(c_5m) < 35:
+        return
+
+    closes = [c["c"] for c in c_5m]
     px = closes[-1]
     latest_price = px
+    vwap = calc_intraday_vwap(c_5m, today_str)
+    latest_vwap = vwap
 
-    # Manage Active Gold Trade
-    if active_trade:
-        t = active_trade
-        if t["side"] == "BUY":
-            move = px - t["entry"]
-            if px > t["peak"]:
-                t["peak"] = px
-            if move >= BE_TRIGGER_DOLLARS and not t["be_locked"]:
-                t["sl"] = t["entry"] + 0.50
-                t["be_locked"] = True
-                send_tg(f"🛡️ *Gold Breakeven Locked!* BUY\nSL moved to `${t['sl']:.2f}` (+${move:.2f} move)")
-            if move >= PARTIAL_TP_DOLLARS and not t["partial_done"]:
-                half_oz = round(t["rem_oz"] * 0.5, 2)
-                t["rem_oz"] = round(t["rem_oz"] - half_oz, 2)
-                t["partial_done"] = True
-                t["sl"] = t["entry"] + 1.50
-                booked = record_close("BUY", "PARTIAL-50%", t["entry"], px, half_oz)
-                send_tg(f"💰 *Gold 50% Booked!* +`${booked:.2f}` @ `${px:.2f}`\nRunner SL locked at `${t['sl']:.2f}`")
-            if move >= TRAIL_START_DOLLARS:
-                new_sl = t["peak"] - TRAIL_GAP_DOLLARS
-                if new_sl > t["sl"]:
-                    t["sl"] = new_sl
-                    t["trailing"] = True
-            if px <= t["sl"]:
-                reason = "TRAIL-RUNNER" if t["trailing"] else ("PROFIT-LOCK" if t["partial_done"] else ("BREAKEVEN" if t["be_locked"] else "STOP-LOSS"))
-                pnl = record_close("BUY", reason, t["entry"], px, t["rem_oz"])
-                if reason == "STOP-LOSS":
-                    last_sl_time = time.time()
-                active_trade = None
-                send_tg(f"🔔 *GOLD {reason}* | BUY\nEntry: `${t['entry']:.2f}` → Exit: `${px:.2f}`\nNet PnL: `${pnl:+.2f}` | Balance: *${VIRTUAL_BALANCE:.2f}*")
-        else:
-            move = t["entry"] - px
-            if px < t["peak"]:
-                t["peak"] = px
-            if move >= BE_TRIGGER_DOLLARS and not t["be_locked"]:
-                t["sl"] = t["entry"] - 0.50
-                t["be_locked"] = True
-                send_tg(f"🛡️ *Gold Breakeven Locked!* SELL\nSL moved to `${t['sl']:.2f}` (+${move:.2f} move)")
-            if move >= PARTIAL_TP_DOLLARS and not t["partial_done"]:
-                half_oz = round(t["rem_oz"] * 0.5, 2)
-                t["rem_oz"] = round(t["rem_oz"] - half_oz, 2)
-                t["partial_done"] = True
-                t["sl"] = t["entry"] - 1.50
-                booked = record_close("SELL", "PARTIAL-50%", t["entry"], px, half_oz)
-                send_tg(f"💰 *Gold 50% Booked!* +`${booked:.2f}` @ `${px:.2f}`\nRunner SL locked at `${t['sl']:.2f}`")
-            if move >= TRAIL_START_DOLLARS:
-                new_sl = t["peak"] + TRAIL_GAP_DOLLARS
-                if new_sl < t["sl"]:
-                    t["sl"] = new_sl
-                    t["trailing"] = True
-            if px >= t["sl"]:
-                reason = "TRAIL-RUNNER" if t["trailing"] else ("PROFIT-LOCK" if t["partial_done"] else ("BREAKEVEN" if t["be_locked"] else "STOP-LOSS"))
-                pnl = record_close("SELL", reason, t["entry"], px, t["rem_oz"])
-                if reason == "STOP-LOSS":
-                    last_sl_time = time.time()
-                active_trade = None
-                send_tg(f"🔔 *GOLD {reason}* | SELL\nEntry: `${t['entry']:.2f}` → Exit: `${px:.2f}`\nNet PnL: `${pnl:+.2f}` | Balance: *${VIRTUAL_BALANCE:.2f}*")
+    is_open, session_label = get_session_info(now_ist)
+    if paused_today_date == today_str or not is_open:
         return
-
-    # Scan New Entry (Only during London/NY active hours & valid 1H trend)
-    if paused_today_date == today_str or not is_active_session(now_ist):
-        return
-    if (time.time() - last_sl_time) < COOLDOWN_SEC:
+    if (time.time() - last_close_time) < UNIVERSAL_COOLDOWN_SEC:
         return
 
     ema9 = calc_ema(closes[-20:], 9)
     ema21 = calc_ema(closes[-25:], 21)
     rsi = calc_rsi(closes, 14)
-    atr = calc_atr(candles, 14)
-    sl_dist = max(4.0, min(12.0, round(atr * ATR_SL_MULT, 2)))
+    atr = calc_atr(c_5m, 14)
+    sl_dist = max(3.50, min(7.50, round(atr * ATR_SL_MULT, 2)))
     risk_dollars = VIRTUAL_BALANCE * RISK_PER_TRADE_PCT
     lot_oz = max(0.10, round(risk_dollars / sl_dist, 2))
+    last_candle = c_5m[-1]
 
-    if trend_1h_cache["dir"] == "BULL" and ema9 > ema21 and 52 <= rsi <= 68:
+    # 5m VWAP + EMA9/21 + Candle Color + 1H/15m Trend Confluence
+    if (
+        trend_cache["dir"] == "BULL"
+        and px > vwap
+        and px > ema9 > ema21
+        and last_candle["c"] > last_candle["o"]
+        and 53 <= rsi <= 66
+        and not is_zone_blocked("BUY", px)
+    ):
         sl = round(px - sl_dist, 2)
         active_trade = {
             "side": "BUY", "entry": px, "sl": sl, "peak": px,
             "rem_oz": lot_oz, "be_locked": False, "partial_done": False, "trailing": False
         }
         send_tg(
-            f"🚀 *GOLD BUY (LONG)* [1H: BULL | ADX: {trend_1h_cache['adx']:.1f}]\n"
-            f"Size: `{lot_oz:.2f} oz` | Entry: `${px:.2f}`\n"
-            f"ATR SL: `${sl:.2f}` (-${sl_dist:.2f}) | BE: +$4 | 50% TP: +$6.5"
+            f"🚀 *GOLD SNIPER BUY* [{session_label}]\n"
+            f"1H+15m: `BULL` (ADX {trend_cache['adx']:.1f}) | 5m VWAP: `${vwap:.2f}`\n"
+            f"Size: `{lot_oz:.2f} oz` @ `${px:.2f}` | RSI: `{rsi:.1f}`\n"
+            f"Tight SL: `${sl:.2f}` (-${sl_dist:.2f}) | BE: +$3.5 | 50% TP: +$5.5"
         )
-    elif trend_1h_cache["dir"] == "BEAR" and ema9 < ema21 and 32 <= rsi <= 48:
+    elif (
+        trend_cache["dir"] == "BEAR"
+        and px < vwap
+        and px < ema9 < ema21
+        and last_candle["c"] < last_candle["o"]
+        and 34 <= rsi <= 47
+        and not is_zone_blocked("SELL", px)
+    ):
         sl = round(px + sl_dist, 2)
         active_trade = {
             "side": "SELL", "entry": px, "sl": sl, "peak": px,
             "rem_oz": lot_oz, "be_locked": False, "partial_done": False, "trailing": False
         }
         send_tg(
-            f"🔻 *GOLD SELL (SHORT)* [1H: BEAR | ADX: {trend_1h_cache['adx']:.1f}]\n"
-            f"Size: `{lot_oz:.2f} oz` | Entry: `${px:.2f}`\n"
-            f"ATR SL: `${sl:.2f}` (+${sl_dist:.2f}) | BE: +$4 | 50% TP: +$6.5"
+            f"🔻 *GOLD SNIPER SELL* [{session_label}]\n"
+            f"1H+15m: `BEAR` (ADX {trend_cache['adx']:.1f}) | 5m VWAP: `${vwap:.2f}`\n"
+            f"Size: `{lot_oz:.2f} oz` @ `${px:.2f}` | RSI: `{rsi:.1f}`\n"
+            f"Tight SL: `${sl:.2f}` (+${sl_dist:.2f}) | BE: +$3.5 | 50% TP: +$5.5"
         )
 
 if __name__ == "__main__":
@@ -382,16 +443,17 @@ if __name__ == "__main__":
     threading.Thread(target=keep_alive, daemon=True).start()
     threading.Thread(target=tg_listener, daemon=True).start()
     send_tg(
-        f"✅ *XAU/USD Gold Pro Bot V1 Live!*\n"
-        f"• Strategy: `1H` EMA50 + ADX (>22) & `15m` Momentum\n"
-        f"• Filter: London/NY Session Only (12:30 PM - 11:30 PM IST)\n"
-        f"• Protection: BE (+$4) | 50% Book (+$6.5) | Trail (+$8.5)\n"
+        f"✅ *XAU/USD Gold Sniper Scalper V2 Live!*\n"
+        f"• Engine: `1H+15m` Trend + `5m` VWAP Sniper + `1m` (15s) Fast Trail\n"
+        f"• Fixes: 30m Universal Cooldown + $4 Rejection Zone Block + $7.50 Max SL\n"
+        f"• Lock: BE (+$3.5) | 50% Book (+$5.5) | Tight $2.5 Trail (+$7.5)\n"
         f"Balance: *${VIRTUAL_BALANCE:.2f}* | Commands: `/status` `/history` `/session`"
     )
     while True:
         try:
-            scan_gold()
-            print(f"Gold Scan @ {datetime.now(IST).strftime('%H:%M:%S IST')} | Px: ${latest_price:.2f} | Bal: ${VIRTUAL_BALANCE:.2f}")
+            scan_gold_scalper()
+            print(f"Gold V2 @ {datetime.now(IST).strftime('%H:%M:%S IST')} | Px: ${latest_price:.2f} | VWAP: ${latest_vwap:.2f} | Bal: ${VIRTUAL_BALANCE:.2f}")
         except Exception as e:
-            print("Gold loop err:", e)
-        time.sleep(60)
+            print("Gold V2 loop err:", e)
+        # Check every 15s when trade is open (1m fast trailing), every 45s when scanning
+        time.sleep(15 if active_trade else 45)
